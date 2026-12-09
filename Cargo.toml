@@ -32,11 +32,11 @@ chrono = { version = "0.4", features = [ "serde" ] }
 num_cpus = "1.13"
 gettext-rs = { version = "0.7", features = ["gettext-system"] }
 nalgebra = "0.31"
-fitsio = "0.20"
 path-absolutize = "3.0"
 pathdiff = "0.2"
 rand = "0.8" # for compressor tests
 macros = { path = "./macros" }
+fitsio-pure = { version = "0.29.0", features = ["parallel"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "1.7"
