@@ -6,9 +6,9 @@ use itertools::*;
 use bitstream_io::{BitWriter, BitReader};
 use chrono::prelude::*;
 use fitsio_pure::{
-    hdu::{Hdu, HduInfo},
+    hdu::Hdu,
     header::Card as FitsCard,
-    image::ImageData as FitsImageData,
+    image::{equivalent_bitpix, image_dimensions, Blank, Region},
     image_writer::ImageWriter,
     stream::FitsReader,
     value::Value as FitsValue,
@@ -567,12 +567,7 @@ fn write_info_into_tiff<W: Write + Seek, K: TiffKind>(
 /// Width, height and is_color_image of a 2D or 3-plane RGB image HDU
 /// (plain or tile-compressed)
 fn fits_image_shape(hdu: &Hdu) -> Option<(usize, usize, bool)> {
-    let naxes = match &hdu.info {
-        HduInfo::Primary { naxes, .. } | HduInfo::Image { naxes, .. } => naxes,
-        HduInfo::CompressedImage { znaxes, .. } => znaxes,
-        _ => return None,
-    };
-    match *naxes.as_slice() {
+    match *image_dimensions(hdu).ok()?.as_slice() {
         [width, height] => Some((width, height, false)),
         [width, height, 3] => Some((width, height, true)),
         _ => None,
@@ -627,18 +622,9 @@ impl FitsKeys<'_> {
 }
 
 /// Maximum sample value of the image's type as cfitsio reports it
-/// (`fits_get_img_equivtype`: BITPIX, or the integer type that integral
-/// BSCALE/BZERO map it to); 1.0 for floating-point data
-fn fits_image_type_max(hdu: &Hdu) -> f64 {
-    let bitpix = match &hdu.info {
-        HduInfo::Primary { bitpix, .. } | HduInfo::Image { bitpix, .. } => *bitpix,
-        HduInfo::CompressedImage { zbitpix, .. } => *zbitpix,
-        _ => return 1.0,
-    };
-    let keys = FitsKeys(&hdu.cards);
-    let bscale = keys.f64("BSCALE").unwrap_or(1.0);
-    let bzero = keys.f64("BZERO").unwrap_or(0.0);
-    let type_max = |bitpix| match bitpix {
+/// (`fits_get_img_equivtype`); 1.0 for floating-point data
+fn fits_image_type_max(hdu: &Hdu) -> anyhow::Result<f64> {
+    Ok(match equivalent_bitpix(hdu)? {
         8 => u8::MAX as f64,
         10 => i8::MAX as f64,
         16 => i16::MAX as f64,
@@ -647,77 +633,16 @@ fn fits_image_type_max(hdu: &Hdu) -> f64 {
         40 => u32::MAX as f64,
         64 => i64::MAX as f64,
         _ => 1.0,
-    };
-    if bscale == 1.0 && bzero == 0.0 {
-        return type_max(bitpix);
-    }
-    let (min_val, max_val) = match bitpix {
-        8 => (0.0, 255.0),
-        16 => (-32768.0, 32767.0),
-        32 => (-2147483648.0, 2147483647.0),
-        _ => return type_max(bitpix),
-    };
-    let (min_val, max_val) = if bscale >= 0.0 {
-        (bzero + bscale * min_val, bzero + bscale * max_val)
-    } else {
-        (bzero + bscale * max_val, bzero + bscale * min_val)
-    };
-    let int_zero = if bzero < 2147483648.0 { bzero as i64 } else { 0 };
-    let equiv_type =
-        if bzero != 2147483648.0 && (int_zero as f64 != bzero || bscale as i64 as f64 != bscale) {
-            -32 // scaled to floating point
-        } else if min_val == -128.0 && max_val == 127.0 {
-            10
-        } else if min_val >= -32768.0 && max_val <= 32767.0 {
-            16
-        } else if min_val >= 0.0 && max_val <= 65535.0 {
-            20
-        } else if min_val >= -2147483648.0 && max_val <= 2147483647.0 {
-            32
-        } else if min_val >= 0.0 && max_val < 4294967296.0 {
-            40
-        } else {
-            -64
-        };
-    type_max(equiv_type)
+    })
 }
 
 /// Image samples as f32 with BZERO/BSCALE applied, as cfitsio reads them
 /// as TFLOAT (no BLANK checks; unscaled values are converted unchanged)
-fn read_fits_image_f32(reader: &mut FitsReader<File>, hdu: &Hdu) -> anyhow::Result<Vec<f32>> {
-    let keys = FitsKeys(&hdu.cards);
-    let bscale = keys.f64("BSCALE").unwrap_or(1.0);
-    let bzero = keys.f64("BZERO").unwrap_or(0.0);
-    if let HduInfo::Primary { bitpix: 8 | 16 | -32, naxes }
-         | HduInfo::Image { bitpix: 8 | 16 | -32, naxes } = &hdu.info {
-        // Samples convert to f32 exactly: decode straight into the result
-        let mut data = vec![0.0; naxes.iter().product()];
-        reader.read_image_into_f32(&mut data)?;
-        if bscale != 1.0 || bzero != 0.0 {
-            data.iter_mut().for_each(|x| *x = (*x as f64 * bscale + bzero) as f32);
-        }
-        return Ok(data);
-    }
-    let raw = reader.read_image()?;
-    if bscale == 1.0 && bzero == 0.0 {
-        return Ok(match raw {
-            FitsImageData::U8(v) => v.iter().map(|&x| x as f32).collect(),
-            FitsImageData::I16(v) => v.iter().map(|&x| x as f32).collect(),
-            FitsImageData::I32(v) => v.iter().map(|&x| x as f32).collect(),
-            FitsImageData::I64(v) => v.iter().map(|&x| x as f32).collect(),
-            FitsImageData::F32(v) => v,
-            FitsImageData::F64(v) => v.iter().map(|&x| x as f32).collect(),
-        });
-    }
-    let scale = |x: f64| (x * bscale + bzero) as f32;
-    Ok(match raw {
-        FitsImageData::U8(v) => v.iter().map(|&x| scale(x as f64)).collect(),
-        FitsImageData::I16(v) => v.iter().map(|&x| scale(x as f64)).collect(),
-        FitsImageData::I32(v) => v.iter().map(|&x| scale(x as f64)).collect(),
-        FitsImageData::I64(v) => v.iter().map(|&x| scale(x as f64)).collect(),
-        FitsImageData::F32(v) => v.into_iter().map(|x| scale(x as f64)).collect(),
-        FitsImageData::F64(v) => v.iter().map(|&x| scale(x)).collect(),
-    })
+fn read_fits_image_f32(
+    reader: &mut FitsReader<File>,
+    region: Region
+) -> anyhow::Result<Vec<f32>> {
+    Ok(reader.read_physical(&region, Blank::Keep)?)
 }
 
 fn load_src_file_info_from_fits_hdu(
@@ -778,7 +703,7 @@ pub fn load_image_from_fits_file(
     let camera_params = find_camera_params(info.camera.as_deref());
 
     if !is_color_image && (info.cfa_type.is_some() || camera_params.is_some() || force_as_raw) {
-        let max = fits_image_type_max(&image_hdu);
+        let max = fits_image_type_max(&image_hdu)?;
 
         let ct = info.cfa_type.or_else(|| camera_params.and_then(|(_, ct, _)| ct));
         let black = FitsKeys(&image_hdu.cards).f32("BLKLEVEL").unwrap_or(0.0);
@@ -796,7 +721,7 @@ pub fn load_image_from_fits_file(
             iso: info.iso,
         };
 
-        let data = read_fits_image_f32(&mut reader, &image_hdu)?;
+        let data = read_fits_image_f32(&mut reader, Region::Whole)?;
         let image = ImageLayerF32::new_from_vec(width as Crd, height as Crd, data);
 
         let raw = RawImage {
@@ -815,16 +740,17 @@ pub fn load_image_from_fits_file(
 
     let mut image = Image::new();
 
-    let mut data = read_fits_image_f32(&mut reader, &image_hdu)?;
     if is_color_image {
-        let b_data = data.split_off(2 * width * height);
-        let g_data = data.split_off(width * height);
-        let r_data = data;
+        // A stream reads one region of an HDU, so each next plane reopens the file
+        let r_data = read_fits_image_f32(&mut reader, Region::Plane(0))?;
+        let g_data = read_fits_image_f32(&mut open_fits_image(file_name)?.0, Region::Plane(1))?;
+        let b_data = read_fits_image_f32(&mut open_fits_image(file_name)?.0, Region::Plane(2))?;
 
         image.r = ImageLayerF32::new_from_vec(width as Crd, height as Crd, r_data);
         image.g = ImageLayerF32::new_from_vec(width as Crd, height as Crd, g_data);
         image.b = ImageLayerF32::new_from_vec(width as Crd, height as Crd, b_data);
     } else {
+        let data = read_fits_image_f32(&mut reader, Region::Whole)?;
         image.l = ImageLayerF32::new_from_vec(width as Crd, height as Crd, data);
     }
 
