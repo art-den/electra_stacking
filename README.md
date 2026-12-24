@@ -6,7 +6,6 @@ Software for stacking of deep sky astronomical images
 * MSYS: https://www.msys2.org/
 * Libs and tools (type inside MSYS command line):
 ```
-pacman -S mingw-w64-x86_64-cfitsio
 pacman -S mingw-w64-x86_64-gtk3 mingw-w64-x86_64-pkg-config
 pacman -S base-devel mingw-w64-x86_64-gcc libxml2-devel tar
 ```
@@ -19,7 +18,7 @@ set MSYSTEM_PREFIX=c:\msys64\mingw64
 * Rust compiler: https://www.rust-lang.org/tools/install
 * Libs and tools:
 ```
-sudo apt install gcc libgtk-3-dev build-essential libcfitsio-dev
+sudo apt install gcc libgtk-3-dev build-essential
 ```
 
 ## How to build
